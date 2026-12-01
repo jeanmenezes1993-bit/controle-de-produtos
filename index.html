@@ -848,12 +848,16 @@ async function finalizarTela(telaId){
   if(duplicado){ toast(`Produto "${duplicado}" está duplicado nesta tela. Corrija antes de salvar.`,true); return; }
 
   const competencia=data.slice(0,7);
-  const existe=!!getHist(telaId, competencia);
+  // nunca substitui um cartao ja salvo: se o mes ja tem cartao, pede outra data
+  if(getHist(telaId, competencia)){
+    alert(`A ${nome} já tem um cartão salvo de ${competenciaLabel(competencia)}.\n\n`+
+      `Para não perder o cartão antigo, altere a "Data da auditoria" para o mês do novo preenchimento e clique em "Salvar tela" de novo.`);
+    return;
+  }
   if(!confirm(
     `Salvar ${nome} (${competenciaLabel(competencia)})?\n\n`+
-    `• Será criado o cartão em PDF com os números atuais.\n`+
-    `• Sistema Novo e Físico serão zerados; SKUs e descrições permanecem.`+
-    (existe?`\n\nAtenção: já existe um registro de ${competenciaLabel(competencia)} para esta tela e ele será substituído.`:'')
+    `• Será criado um cartão novo em PDF com os números atuais; os cartões anteriores continuam guardados.\n`+
+    `• Sistema Novo e Físico serão zerados; SKUs e descrições permanecem.`
   )) return;
 
   // 1) fotografia primeiro: se falhar, nada e zerado
