@@ -269,6 +269,8 @@
   .hist-title{font-size:12.5px;font-weight:500;color:var(--mut)}
   .screen-view .hist-card{flex-direction:row;align-items:center;gap:10px;min-width:0;padding:6px 6px 6px 14px;border-radius:10px;box-shadow:none}
   .screen-view .hist-card::before{display:none}
+  .screen-view .hist-card .hc-tag{color:var(--mut);font-size:11.5px;font-weight:500;white-space:nowrap}
+  .aud-top .hist-card{border-color:color-mix(in srgb,var(--brand) 40%,var(--line))}
   .screen-view .hist-card .hc-month{font-size:14px}
   .screen-view .hist-card .hc-info{font-size:12px}
   .screen-view .hist-card .hc-btns{margin:0;gap:4px}
@@ -577,7 +579,7 @@ function setLock(telaId, locked){
   // botao muda de rotulo
   const saveBtn=$('#save-'+telaId);
   if(saveBtn){
-    saveBtn.textContent = locked ? 'Editar' : 'Salvar tela';
+    saveBtn.textContent = locked ? 'Editar' : 'Salvar alterações';
     saveBtn.classList.toggle('ghost', locked);
   }
 }
@@ -592,9 +594,11 @@ function buildScreens(){
         <div class="aud-top">
           <h1 class="aud-title">${t.nome}</h1>
           <div class="save-card unsaved" id="savecard-${t.id}"><span class="sc-dot"></span><span class="save-card-month" id="savemonth-${t.id}">Não salva</span></div>
+          <div class="hist-cards" id="lastcard-${t.id}"></div>
           <div class="spacer"></div>
           <button class="btn-sm danger" id="del-${t.id}">Excluir tela</button>
-          <button class="btn-sm" id="save-${t.id}">Salvar tela</button>
+          <button class="btn-sm ghost" id="save-${t.id}">Salvar alterações</button>
+          <button class="btn-sm" id="final-${t.id}" title="Gera o cartão em PDF e zera Sistema Novo e Físico">Salvar tela</button>
         </div>
         <div class="aud-fields">
           <div class="field">
@@ -656,6 +660,7 @@ function buildScreens(){
       else saveTela(t.id);                        // estava editando: salva e trava
     };
     $('#del-'+t.id).onclick=()=>deleteTela(t.id);
+    $('#final-'+t.id).onclick=()=>finalizarTela(t.id);
     $('#pdf-'+t.id).onclick=()=>gerarPDF(t.id);
     $('#csv-'+t.id).onclick=()=>gerarCSV(t.id);
     $('#search-'+t.id).addEventListener('input',()=>filtrarTabela(t.id));
@@ -824,18 +829,54 @@ async function saveTela(telaId){
     const ins=await sb.from('produtos_auditoria').insert(rows);
     if(ins.error){ toast('Erro ao salvar: '+ins.error.message,true); return; }
   }
-  // grava/atualiza a fotografia no historico, por competencia (AAAA-MM)
-  if(itens.length){
-    const competencia=(data||hoje()).slice(0,7);
-    const hist={
-      tela_id:telaId, competencia, data_auditoria:data,
-      responsavel:responsavelTela, itens:itens,
-    };
-    const up=await sb.from('auditoria_historico')
-      .upsert(hist, {onConflict:'tela_id,competencia'});
-    if(up.error){ toast('Salvo, mas houve erro no histórico: '+up.error.message,true); }
-  }
-  toast(`${TELAS.find(t=>t.id===telaId).nome} salva (${itens.length} itens).`);
+  // o historico (cartao em PDF) so e gravado por "Salvar tela" (finalizarTela),
+  // para um salvamento parcial nao sobrescrever o registro ja fechado do mes
+  toast(`${TELAS.find(t=>t.id===telaId).nome}: alterações salvas (${itens.length} itens).`);
+  await loadAll();
+}
+
+// "Salvar tela": guarda a fotografia do mes (cartao em PDF) e zera Sistema Novo e Fisico,
+// mantendo SKUs e descricoes para a proxima contagem
+async function finalizarTela(telaId){
+  const nome=TELAS.find(t=>t.id===telaId).nome;
+  const {data, itens, responsavelTela}=readTela(telaId);
+  if(!data){ toast('Informe a data da auditoria.',true); return; }
+  if(!itens.length){ toast('Lance ao menos um produto antes de salvar a tela.',true); return; }
+  const contagem={};
+  itens.forEach(i=>{ const v=i.produto.toLowerCase(); contagem[v]=(contagem[v]||0)+1; });
+  const duplicado=Object.keys(contagem).find(v=>contagem[v]>1);
+  if(duplicado){ toast(`Produto "${duplicado}" está duplicado nesta tela. Corrija antes de salvar.`,true); return; }
+
+  const competencia=data.slice(0,7);
+  const existe=!!getHist(telaId, competencia);
+  if(!confirm(
+    `Salvar ${nome} (${competenciaLabel(competencia)})?\n\n`+
+    `• Será criado o cartão em PDF com os números atuais.\n`+
+    `• Sistema Novo e Físico serão zerados; SKUs e descrições permanecem.`+
+    (existe?`\n\nAtenção: já existe um registro de ${competenciaLabel(competencia)} para esta tela e ele será substituído.`:'')
+  )) return;
+
+  // 1) fotografia primeiro: se falhar, nada e zerado
+  const up=await sb.from('auditoria_historico').upsert(
+    {tela_id:telaId, competencia, data_auditoria:data, responsavel:responsavelTela, itens},
+    {onConflict:'tela_id,competencia'});
+  if(up.error){ toast('Erro ao salvar o cartão: '+up.error.message,true); return; }
+
+  // 2) tela atual: mesmos produtos, numeros zerados
+  const del=await sb.from('produtos_auditoria').delete().eq('tela_id',telaId);
+  if(del.error){ toast('Cartão salvo, mas houve erro ao zerar a tela: '+del.error.message,true); return; }
+  const rows=itens.map(i=>({
+    tela_id:telaId, data_auditoria:data,
+    proxima_auditoria:addDays(data,PRAZO_DIAS),
+    produto:i.produto, descricao:i.descricao,
+    sistema_novo:0, fisico:0, divergencia:0,
+    responsavel:i.responsavel, encontrado:i.encontrado,
+    motivo:i.encontrado?null:i.motivo, data_verificacao:i.data_verificacao,
+  }));
+  const ins=await sb.from('produtos_auditoria').insert(rows);
+  if(ins.error){ toast('Cartão salvo, mas houve erro ao zerar a tela: '+ins.error.message,true); return; }
+
+  toast(`${nome} salva. Cartão de ${competenciaLabel(competencia)} criado e contagens zeradas.`);
   await loadAll();
 }
 
@@ -945,33 +986,37 @@ function competenciaLabel(comp){
   return `${MESES[Number(m)-1]}/${y}`;
 }
 
+function histCardEl(telaId, r, destaque){
+  const qtd=Array.isArray(r.itens)?r.itens.length:0;
+  const card=document.createElement('div');
+  card.className='hist-card';
+  card.title=`Responsável: ${r.responsavel||'—'}`;
+  card.innerHTML=`
+    ${destaque?'<div class="hc-tag">Última salva</div>':''}
+    <div class="hc-month">${competenciaLabel(r.competencia)}</div>
+    <div class="hc-info">${qtd} ${qtd===1?'produto':'produtos'}</div>
+    <div class="hc-btns">
+      <button class="btn-sm ghost">Ver</button>
+      <button class="btn-sm ghost">PDF</button>
+    </div>
+    <button class="hc-trash" title="Excluir este mês" aria-label="Excluir ${competenciaLabel(r.competencia)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>`;
+  card.querySelector('.hc-trash').onclick=()=>deleteHist(telaId, r.competencia);
+  const btns=card.querySelectorAll('.hc-btns button');
+  btns[0].onclick=()=>verHist(telaId, r.competencia);
+  btns[1].onclick=()=>pdfHist(telaId, r.competencia);
+  return card;
+}
+
+// ultimo cartao salvo fica ao lado do titulo da tela; os demais, em "Meses anteriores"
 function renderHistCards(telaId){
   const host=$('#histcards-'+telaId); if(!host) return;
   const lista=HIST[telaId]||[];
-  // esconde a competencia que é a mesma da tela atual (evita duplicar o cartão principal)
-  const compAtual=(DADOS[telaId]?.data_auditoria||'').slice(0,7);
-  const outras=lista.filter(r=>r.competencia!==compAtual);
+  const [ultimo, ...anteriores]=lista;
+  const top=$('#lastcard-'+telaId);
+  if(top){ top.innerHTML=''; if(ultimo) top.appendChild(histCardEl(telaId, ultimo, true)); }
   host.innerHTML='';
-  const strip=$('#histstrip-'+telaId); if(strip) strip.style.display = outras.length ? '' : 'none';
-  outras.forEach(r=>{
-    const qtd=Array.isArray(r.itens)?r.itens.length:0;
-    const card=document.createElement('div');
-    card.className='hist-card';
-    card.title=`Responsável: ${r.responsavel||'—'}`;
-    card.innerHTML=`
-      <div class="hc-month">${competenciaLabel(r.competencia)}</div>
-      <div class="hc-info">${qtd} ${qtd===1?'produto':'produtos'}</div>
-      <div class="hc-btns">
-        <button class="btn-sm ghost">Ver</button>
-        <button class="btn-sm ghost">PDF</button>
-      </div>
-      <button class="hc-trash" title="Excluir este mês" aria-label="Excluir ${competenciaLabel(r.competencia)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>`;
-    card.querySelector('.hc-trash').onclick=()=>deleteHist(telaId, r.competencia);
-    const btns=card.querySelectorAll('.hc-btns button');
-    btns[0].onclick=()=>verHist(telaId, r.competencia);
-    btns[1].onclick=()=>pdfHist(telaId, r.competencia);
-    host.appendChild(card);
-  });
+  const strip=$('#histstrip-'+telaId); if(strip) strip.style.display = anteriores.length ? '' : 'none';
+  anteriores.forEach(r=>host.appendChild(histCardEl(telaId, r, false)));
 }
 
 function getHist(telaId, competencia){
